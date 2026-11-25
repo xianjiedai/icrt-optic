@@ -1,5 +1,5 @@
-from typing import Optional
-
+# Modified for the OPTIC benchmark's ICRT baseline: strict CrossMAE checkpoint loading with a coverage report.
+from dataclasses import dataclass
 from functools import partial
 from typing import Optional
 
@@ -9,7 +9,6 @@ import torch.nn.functional as F
 
 import timm
 import timm.models.vision_transformer
-from timm.layers import Mlp
 from timm.layers.config import use_fused_attn
 from timm.layers.mlp import Mlp
 from timm.layers.weight_init import trunc_normal_tf_
@@ -18,6 +17,223 @@ from torch.jit import Final
 import loralib as lora
 import numpy as np
 from .pos_embed import get_1d_sincos_pos_embed_from_grid
+
+
+_ALLOWED_CROSSMAE_INTERFACE_PREFIXES = ("head.", "norm.", "fc_norm.")
+_ALLOWED_CROSSMAE_AUXILIARY_KEYS = ("mask_token", "decoder_pos_embed")
+_ALLOWED_CROSSMAE_AUXILIARY_PREFIXES = (
+    "dec_norms.",
+    "wfm.",
+    "decoder_blocks.",
+    "decoder_norm.",
+    "decoder_pred.",
+)
+
+
+def _matches_prefix(key: str, prefixes: tuple[str, ...]) -> bool:
+    return any(key.startswith(prefix) for prefix in prefixes)
+
+
+@dataclass(frozen=True)
+class VisionCheckpointLoadReport:
+    """Exact accounting for a checkpoint loaded into a vision backbone.
+
+    ``timm.models.load_checkpoint(..., strict=False)`` returns incompatible
+    keys, which a call site may discard.  Keeping the accounting here
+    lets experiment entry points fail closed without making every other
+    caller strict.
+    """
+
+    checkpoint_path: str
+    model_key_count: int
+    checkpoint_key_count: int
+    required_keys: tuple[str, ...]
+    allowed_interface_keys: tuple[str, ...]
+    loaded_keys: tuple[str, ...]
+    missing_keys: tuple[str, ...]
+    unexpected_keys: tuple[str, ...]
+    allowed_unexpected_keys: tuple[str, ...]
+    disallowed_unexpected_keys: tuple[str, ...]
+    shape_mismatches: tuple[tuple[str, tuple[int, ...], tuple[int, ...]], ...]
+    allowed_missing_keys: tuple[str, ...]
+    required_missing_keys: tuple[str, ...]
+    allowed_shape_mismatches: tuple[str, ...]
+    required_shape_mismatches: tuple[str, ...]
+
+    @property
+    def required_key_count(self) -> int:
+        return len(self.required_keys)
+
+    @property
+    def required_loaded_count(self) -> int:
+        return self.required_key_count - len(self.required_missing_keys)
+
+    @property
+    def complete_backbone_coverage(self) -> bool:
+        return not self.required_missing_keys and not self.required_shape_mismatches
+
+    @property
+    def strict_checkpoint_compatible(self) -> bool:
+        return self.complete_backbone_coverage and not self.disallowed_unexpected_keys
+
+    def require_complete_backbone(self) -> None:
+        """Reject any randomly initialized parameter in the required backbone."""
+
+        if self.strict_checkpoint_compatible:
+            return
+        details = []
+        if self.required_missing_keys:
+            details.append(f"missing={list(self.required_missing_keys)}")
+        if self.required_shape_mismatches:
+            details.append(
+                f"shape_mismatches={list(self.required_shape_mismatches)}"
+            )
+        if self.disallowed_unexpected_keys:
+            details.append(
+                f"disallowed_unexpected={list(self.disallowed_unexpected_keys)}"
+            )
+        raise RuntimeError(
+            "Vision checkpoint does not completely cover the required backbone: "
+            + ", ".join(details)
+        )
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "checkpoint_path": self.checkpoint_path,
+            "model_key_count": self.model_key_count,
+            "checkpoint_key_count": self.checkpoint_key_count,
+            "required_keys": list(self.required_keys),
+            "allowed_interface_keys": list(self.allowed_interface_keys),
+            "loaded_count": len(self.loaded_keys),
+            "loaded_keys": list(self.loaded_keys),
+            "missing_keys": list(self.missing_keys),
+            "unexpected_keys": list(self.unexpected_keys),
+            "allowed_unexpected_keys": list(self.allowed_unexpected_keys),
+            "disallowed_unexpected_keys": list(self.disallowed_unexpected_keys),
+            "shape_mismatches": [
+                {
+                    "key": key,
+                    "checkpoint_shape": list(checkpoint_shape),
+                    "model_shape": list(model_shape),
+                }
+                for key, checkpoint_shape, model_shape in self.shape_mismatches
+            ],
+            "allowed_missing_keys": list(self.allowed_missing_keys),
+            "required_missing_keys": list(self.required_missing_keys),
+            "allowed_shape_mismatches": list(self.allowed_shape_mismatches),
+            "required_shape_mismatches": list(self.required_shape_mismatches),
+            "required_key_count": self.required_key_count,
+            "required_loaded_count": self.required_loaded_count,
+            "complete_backbone_coverage": self.complete_backbone_coverage,
+            "strict_checkpoint_compatible": self.strict_checkpoint_compatible,
+        }
+
+
+def load_vision_checkpoint_with_report(
+    model: nn.Module,
+    checkpoint_path: str,
+    *,
+    require_complete_backbone: bool = False,
+    allowed_interface_prefixes: tuple[str, ...] = _ALLOWED_CROSSMAE_INTERFACE_PREFIXES,
+    allowed_auxiliary_keys: tuple[str, ...] = _ALLOWED_CROSSMAE_AUXILIARY_KEYS,
+    allowed_auxiliary_prefixes: tuple[str, ...] = _ALLOWED_CROSSMAE_AUXILIARY_PREFIXES,
+) -> VisionCheckpointLoadReport:
+    """Load a timm checkpoint and retain complete model/checkpoint accounting.
+
+    Classification heads and the final normalization layer are model
+    interfaces rather than the frozen patch/block backbone used by ICRT, so
+    their absence or shape difference is explicit and allowed.  Every other
+    model parameter is required when ``require_complete_backbone`` is true.
+    Critical shape mismatches always raise, matching (and clarifying) timm's
+    behavior even for non-strict callers.
+    """
+
+    checkpoint_state = timm.models.load_state_dict(
+        checkpoint_path,
+        use_ema=True,
+        device="cpu",
+    )
+    model_state = model.state_dict()
+    allowed_interface_keys = tuple(
+        sorted(
+            key
+            for key in model_state
+            if _matches_prefix(key, allowed_interface_prefixes)
+        )
+    )
+    required_keys = tuple(
+        sorted(key for key in model_state if key not in allowed_interface_keys)
+    )
+    shared_keys = model_state.keys() & checkpoint_state.keys()
+    shape_mismatches = tuple(
+        sorted(
+            (
+                key,
+                tuple(checkpoint_state[key].shape),
+                tuple(model_state[key].shape),
+            )
+            for key in shared_keys
+            if checkpoint_state[key].shape != model_state[key].shape
+        )
+    )
+    mismatch_keys = {key for key, _, _ in shape_mismatches}
+    loaded_keys = tuple(sorted(shared_keys - mismatch_keys))
+    missing_keys = tuple(sorted(model_state.keys() - set(loaded_keys)))
+    unexpected_keys = tuple(sorted(checkpoint_state.keys() - model_state.keys()))
+    allowed_unexpected_keys = tuple(
+        key
+        for key in unexpected_keys
+        if key in allowed_auxiliary_keys
+        or _matches_prefix(key, allowed_auxiliary_prefixes)
+    )
+    disallowed_unexpected_keys = tuple(
+        key for key in unexpected_keys if key not in allowed_unexpected_keys
+    )
+    allowed_missing_keys = tuple(
+        key for key in missing_keys if _matches_prefix(key, allowed_interface_prefixes)
+    )
+    required_missing_keys = tuple(
+        key for key in missing_keys if not _matches_prefix(key, allowed_interface_prefixes)
+    )
+    allowed_shape_mismatches = tuple(
+        sorted(
+            key
+            for key in mismatch_keys
+            if _matches_prefix(key, allowed_interface_prefixes)
+        )
+    )
+    required_shape_mismatches = tuple(
+        sorted(
+            key
+            for key in mismatch_keys
+            if not _matches_prefix(key, allowed_interface_prefixes)
+        )
+    )
+
+    compatible_state = {key: checkpoint_state[key] for key in loaded_keys}
+    model.load_state_dict(compatible_state, strict=False)
+    report = VisionCheckpointLoadReport(
+        checkpoint_path=str(checkpoint_path),
+        model_key_count=len(model_state),
+        checkpoint_key_count=len(checkpoint_state),
+        required_keys=required_keys,
+        allowed_interface_keys=allowed_interface_keys,
+        loaded_keys=loaded_keys,
+        missing_keys=missing_keys,
+        unexpected_keys=unexpected_keys,
+        allowed_unexpected_keys=allowed_unexpected_keys,
+        disallowed_unexpected_keys=disallowed_unexpected_keys,
+        shape_mismatches=shape_mismatches,
+        allowed_missing_keys=allowed_missing_keys,
+        required_missing_keys=required_missing_keys,
+        allowed_shape_mismatches=allowed_shape_mismatches,
+        required_shape_mismatches=required_shape_mismatches,
+    )
+    if required_shape_mismatches:
+        report.require_complete_backbone()
+    if require_complete_backbone:
+        report.require_complete_backbone()
+    return report
 
 class Attention(nn.Module):
     fused_attn: Final[bool]
@@ -99,7 +315,15 @@ def _create_vision_transformer(variant, pretrained=False, **kwargs):
     )
 
 class VisionEncoder(nn.Module):
-    def __init__(self, name, pretrained=True, global_pool='', finetune=False, lora_rank=8):
+    def __init__(
+            self,
+            name,
+            pretrained=True,
+            global_pool='',
+            finetune=False,
+            lora_rank=8,
+            require_complete_checkpoint=False,
+    ):
         """
         Using timm vision encoder 
         by default, we do not pool visual features at this stage
@@ -116,6 +340,7 @@ class VisionEncoder(nn.Module):
         self.name = name
         self.pretrained = pretrained
         self.finetune = finetune
+        self.checkpoint_load_report: Optional[VisionCheckpointLoadReport] = None
         if finetune == "lora":
             Attention.lora_rank = lora_rank
             timm.models.vision_transformer.Attention = Attention
@@ -125,7 +350,11 @@ class VisionEncoder(nn.Module):
             kwargs = {}
         if "cross-mae-rtx" in name:
             self.model = timm.create_model("vit_base_patch16_224.mae", pretrained=pretrained, global_pool=global_pool, **kwargs)
-            timm.models.load_checkpoint(self.model, name, strict=False)
+            self.checkpoint_load_report = load_vision_checkpoint_with_report(
+                self.model,
+                name,
+                require_complete_backbone=require_complete_checkpoint,
+            )
         elif "dust3r" in name.lower():
             self.model = timm.create_model("vit_large_patch16_224", pretrained=False)
             ckpt = torch.load(name, map_location='cpu')

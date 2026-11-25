@@ -1,3 +1,8 @@
+> **This fork** is used by the ICRT baseline of the [OPTIC benchmark](https://github.com/xianjiedai/OPTIC)
+> (`third_party/icrt` there). It is the upstream code with one commit on top: a learned mode token for the
+> object/position rules, proprio/action dimension overrides, strict CrossMAE checkpoint loading, and GPU image
+> preprocessing (`icrt/data/vision_preprocess.py`). Training and evaluation on OPTIC live in OPTIC's `baselines/icrt`.
+
 # In-Context Imitation Learning via Next-Token Prediction
 by <a href="https://max-fu.github.io">Max (Letian) Fu*</a>, <a href="https://qingh097.github.io/">Huang Huang*</a>, <a href="https://www.linkedin.com/in/gaurav-datta/">Gaurav Datta*</a>, <a href="https://yunliangchen.github.io/">Lawrence Yunliang Chen</a>, <a href="https://autolab.berkeley.edu/people">William Chung-Ho Panitch</a>, <a href="https://fangchenliu.github.io/">Fangchen Liu</a>, <a href="https://www.research.autodesk.com/people/hui-li/">Hui Li</a>, and <a href="https://goldberg.berkeley.edu">Ken Goldberg</a> at UC Berkeley and Autodesk (*equal contribution).
 

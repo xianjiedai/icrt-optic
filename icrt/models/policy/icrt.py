@@ -1,3 +1,4 @@
+# Modified for the OPTIC benchmark's ICRT baseline: learned mode token added to the state latent (mode conditioning); optional forward profiling hooks.
 # test script: 
 # CUDA_VISIBLE_DEVICES=4 python -m llama.icrt
 
@@ -14,12 +15,25 @@ import torch.nn.functional as F
 from timm.layers import Mlp
 from diffusers import DDIMScheduler, DDPMScheduler
 
-from typing import Union, Literal, Optional
+from typing import Any, Union, Literal, Optional
 from .llama import Transformer, ModelArgs
 from .action_head import MLPHead, GMMHead, DiffusionHead
 from icrt.models.backbones.encoders import VisionEncoder, VisionEncoderCNN, AttentionPool, MultiKVAttentionPool
 from icrt.models.losses import losses
 from icrt.data.utils import convert_abs_action, convert_delta_action, scale_action, unscale_action, load_json
+
+
+def _forward_profile_start(forward_profiler: Optional[Any], phase: str) -> None:
+    """Start an optional CUDA phase without imposing profiling on normal runs."""
+    if forward_profiler is not None:
+        forward_profiler.start(phase)
+
+
+def _forward_profile_stop(forward_profiler: Optional[Any], phase: str) -> None:
+    """Stop an optional CUDA phase without synchronizing the current stream."""
+    if forward_profiler is not None:
+        forward_profiler.stop(phase)
+
 
 class ICRT(nn.Module):
     """ 
@@ -58,6 +72,8 @@ class ICRT(nn.Module):
         lora_rank : int = 4,
         camera_pos_emb : bool = False,
         modality_pos_emb : bool = False,
+        mode_conditioning : Literal["none", "learned"] = "none",
+        num_modes : int = 2,
         separate_camera_adapter : bool = False,  
         seq_length : int = 256, # number of (s,a) pairs
         rot_6d : bool = False,
@@ -101,6 +117,7 @@ class ICRT(nn.Module):
         ) 
         self.latent_dim = model_args.dim
         print(f"language model args: {model_args}")
+        self._configure_mode_conditioning(mode_conditioning, num_modes)
 
         # set up diffusion parameters if they are defined 
         if num_train_diffusion_steps is not None:
@@ -365,11 +382,210 @@ class ICRT(nn.Module):
             value.data = value.data.float()
             value.requires_grad = True
 
+    def _configure_mode_conditioning(
+        self,
+        mode_conditioning: Literal["none", "learned"],
+        num_modes: int,
+    ) -> None:
+        """Configure optional controlled-task mode conditioning.
+
+        ``none`` intentionally creates no parameter so upstream checkpoints retain
+        exactly the same state-dict contract.  The first controlled experiment
+        has exactly two modes: object-following (0) and location-following (1).
+        """
+        if mode_conditioning not in ("none", "learned"):
+            raise ValueError(
+                f"mode_conditioning must be 'none' or 'learned', got {mode_conditioning!r}"
+            )
+        if num_modes != 2:
+            raise ValueError(f"num_modes must be 2 for controlled mode conditioning, got {num_modes}")
+
+        self.mode_conditioning = mode_conditioning
+        self.num_modes = num_modes
+        if mode_conditioning == "learned":
+            self.icrt_mode_embedding = nn.Embedding(num_modes, self.latent_dim)
+            # Keep the new conditioning signal small relative to a pretrained
+            # state latent. The counterfactual O/L rows provide different
+            # gradients immediately, so the two vectors do not need a large or
+            # asymmetric initialization to separate.
+            nn.init.normal_(self.icrt_mode_embedding.weight, mean=0.0, std=0.02)
+
+    def _apply_mode_conditioning(
+        self,
+        f_s: torch.Tensor,
+        mode_id: Optional[torch.Tensor],
+        mode_mask: Optional[torch.Tensor],
+        *,
+        require_mode_id: bool,
+    ) -> torch.Tensor:
+        """Add a learned mode vector to selected state latents only.
+
+        Args:
+            f_s: State latents with shape ``[B, T, state_tokens, latent_dim]``.
+            mode_id: Per-sequence integer mode ids with shape ``[B]``.
+            mode_mask: Optional ``[B, T]`` mask. Only entries exactly equal to
+                one receive the embedding. If omitted, all state timesteps are
+                conditioned (the online-inference behavior).
+            require_mode_id: Whether a missing mode id is an error. Training
+                requires it; prompt/inference calls may omit it for upstream or
+                unconditioned support trajectories.
+        """
+        if self.mode_conditioning == "none":
+            return f_s
+
+        if mode_id is None:
+            if require_mode_id:
+                raise ValueError("mode_id is required when mode_conditioning='learned'")
+            return f_s
+
+        if f_s.ndim != 4 or f_s.shape[-1] != self.latent_dim:
+            raise ValueError(
+                "state latents must have shape [B, T, state_tokens, latent_dim], "
+                f"got {tuple(f_s.shape)}"
+            )
+
+        batch_size, seq_length = f_s.shape[:2]
+        if not isinstance(mode_id, torch.Tensor):
+            raise TypeError(f"mode_id must be a torch.Tensor, got {type(mode_id).__name__}")
+        if mode_id.ndim != 1 or mode_id.shape[0] != batch_size:
+            raise ValueError(f"mode_id must have shape [{batch_size}], got {tuple(mode_id.shape)}")
+        if mode_id.dtype not in (
+            torch.uint8,
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+        ):
+            raise TypeError(f"mode_id must have an integer dtype, got {mode_id.dtype}")
+        # Do not materialize a CUDA scalar in Python here: that would insert a
+        # host synchronization into every training forward. CPU batches are
+        # checked explicitly; CUDA out-of-range ids are rejected by Embedding,
+        # while the collator validates values before device transfer.
+        if mode_id.device.type == "cpu" and torch.any((mode_id < 0) | (mode_id >= self.num_modes)):
+            raise ValueError(f"mode_id values must be 0 or 1, got {mode_id.detach().cpu().tolist()}")
+
+        embedding = self.icrt_mode_embedding(mode_id.to(device=f_s.device, dtype=torch.long))
+        embedding = embedding.to(dtype=f_s.dtype)[:, None, None, :]
+
+        # Online inference conditions every query state, so avoid allocating a
+        # dense [B, T] mask on that hot path.
+        if mode_mask is None:
+            return f_s + embedding
+
+        if not isinstance(mode_mask, torch.Tensor):
+            raise TypeError(f"mode mask must be a torch.Tensor, got {type(mode_mask).__name__}")
+        if mode_mask.ndim != 2 or tuple(mode_mask.shape) != (batch_size, seq_length):
+            raise ValueError(
+                f"mode mask must have shape [{batch_size}, {seq_length}], got {tuple(mode_mask.shape)}"
+            )
+        selected_states = mode_mask.to(device=f_s.device) == 1
+        selected_states = selected_states[:, :, None, None].to(dtype=f_s.dtype)
+        return f_s + selected_states * embedding
+
+    def _encode_controlled_twin_vision(
+        self,
+        observation: torch.Tensor,
+        *,
+        sequence_lengths: torch.Tensor,
+        support_num_steps: torch.Tensor,
+        within_twin_index: torch.Tensor,
+        padding_observation: torch.Tensor,
+    ) -> torch.Tensor:
+        """Encode each shared support and canonical padded frame only once.
+
+        The controlled loader guarantees adjacent object/location rows. Their
+        support prefix is byte-identical, while suffix padding is the same
+        normalized zero image everywhere. CrossMAE is frozen and in eval mode,
+        so reusing those features preserves the trainable model computation.
+        """
+        if self.vision_finetune:
+            raise ValueError(
+                "Controlled vision deduplication requires a frozen vision encoder."
+            )
+        if self.vision_encoder.training:
+            raise ValueError(
+                "Controlled vision deduplication requires the vision encoder in eval mode."
+            )
+        if observation.ndim != 6:
+            raise ValueError(
+                "Controlled observation must have shape [B,T,N,C,H,W], got "
+                f"{tuple(observation.shape)}."
+            )
+        batch_size, sequence_length, num_cameras = observation.shape[:3]
+        if batch_size <= 0 or batch_size % 2:
+            raise ValueError(
+                "Controlled vision deduplication requires an even nonzero batch."
+            )
+        metadata = {
+            "sequence_lengths": sequence_lengths,
+            "support_num_steps": support_num_steps,
+            "within_twin_index": within_twin_index,
+        }
+        for name, value in metadata.items():
+            if not isinstance(value, torch.Tensor) or tuple(value.shape) != (
+                batch_size,
+            ):
+                raise ValueError(
+                    f"{name} must be a tensor with shape [{batch_size}]."
+                )
+            if value.device != observation.device:
+                raise ValueError(f"{name} must be on {observation.device}.")
+        if tuple(padding_observation.shape) != tuple(observation.shape[2:]):
+            raise ValueError(
+                "padding_observation must have shape [N,C,H,W], got "
+                f"{tuple(padding_observation.shape)}."
+            )
+        if padding_observation.device != observation.device:
+            raise ValueError(
+                f"padding_observation must be on {observation.device}."
+            )
+
+        timestep = torch.arange(sequence_length, device=observation.device)
+        valid_mask = timestep[None, :] < sequence_lengths[:, None]
+        duplicate_support_mask = (
+            (within_twin_index[:, None] == 1)
+            & (timestep[None, :] < support_num_steps[:, None])
+            & valid_mask
+        )
+        unique_real_mask = valid_mask & ~duplicate_support_mask
+
+        compact_observation = observation[unique_real_mask]
+        compact_observation = torch.cat(
+            [compact_observation, padding_observation.unsqueeze(0)], dim=0
+        )
+        compact_features = self.vision_encoder(compact_observation)
+        unique_real_features = compact_features[:-1]
+        padding_features = compact_features[-1]
+        encoded = compact_features.new_empty(
+            (batch_size, sequence_length, *compact_features.shape[1:])
+        )
+        encoded[unique_real_mask] = unique_real_features
+
+        duplicate_positions = duplicate_support_mask.nonzero(as_tuple=False)
+        duplicate_rows = duplicate_positions[:, 0]
+        duplicate_timesteps = duplicate_positions[:, 1]
+        source_rows = duplicate_rows - 1
+        encoded[duplicate_rows, duplicate_timesteps] = encoded[
+            source_rows, duplicate_timesteps
+        ]
+        encoded[~valid_mask] = padding_features
+        return encoded
+
     def preprocessing(
         self, 
         observation : torch.Tensor, 
         proprio : torch.Tensor,
         action : torch.Tensor,
+        mode_id : Optional[torch.Tensor] = None,
+        mode_mask : Optional[torch.Tensor] = None,
+        *,
+        require_mode_id : bool = False,
+        forward_profiler : Optional[Any] = None,
+        deduplicate_controlled_vision: bool = False,
+        sequence_lengths: Optional[torch.Tensor] = None,
+        support_num_steps: Optional[torch.Tensor] = None,
+        within_twin_index: Optional[torch.Tensor] = None,
+        vision_padding_observation: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         This function preprocesses the observation, proprioception, and action data for the ICRT model.
@@ -378,17 +594,44 @@ class ICRT(nn.Module):
         observation : B, T, N, 3, H, W (batch size, timesteps, num_cameras, 3, height, width)
         proprio : B, T, proprio_dim (batch size, timesteps, proprio_dim)
         action : B, T, action_dim (batch size, timesteps, action_dim)
+        mode_id : B (optional controlled-task mode id)
+        mode_mask : B, T (optional state timesteps to condition)
         robot / dataset type (optional) : B, T, 1 (batch size, timesteps, 1)
         
         Returns:
         torch.Tensor: The preprocessed data, a tensor of shape (B, T * (latent_len+1), self.latent_dim).
         """
         # proprio processing
+        _forward_profile_start(forward_profiler, "proprio_encoder")
         if not self.remove_proprio:
             f_prop = self.icrt_proprio_encoder(proprio) # B, T, self.vision_out_dim
+        _forward_profile_stop(forward_profiler, "proprio_encoder")
         
         # observation processing
-        f_obs = self.vision_encoder(observation) # B, T, N, K, self.vision_out_dim (k is number of patches + cls token)
+        _forward_profile_start(forward_profiler, "vision_encoder")
+        if deduplicate_controlled_vision:
+            controlled_metadata = (
+                sequence_lengths,
+                support_num_steps,
+                within_twin_index,
+                vision_padding_observation,
+            )
+            if any(value is None for value in controlled_metadata):
+                raise ValueError(
+                    "Controlled vision deduplication requires sequence/support/twin/padding metadata."
+                )
+            f_obs = self._encode_controlled_twin_vision(
+                observation,
+                sequence_lengths=sequence_lengths,
+                support_num_steps=support_num_steps,
+                within_twin_index=within_twin_index,
+                padding_observation=vision_padding_observation,
+            )
+        else:
+            f_obs = self.vision_encoder(observation) # B, T, N, K, self.vision_out_dim (k is number of patches + cls token)
+        _forward_profile_stop(forward_profiler, "vision_encoder")
+
+        _forward_profile_start(forward_profiler, "vision_adapter")
         f_obs = self.icrt_vision_norm(f_obs)
         if self.camera_pos_emb:
             f_obs = f_obs + self.icrt_camera_pos_emb # add camera positional embeddings
@@ -411,7 +654,16 @@ class ICRT(nn.Module):
             else:
                 f_s = self.icrt_attn_pooling.combine_forward(f_obs, f_prop) # B, T, latent_len, self.latent_dim
 
+        f_s = self._apply_mode_conditioning(
+            f_s,
+            mode_id,
+            mode_mask,
+            require_mode_id=require_mode_id,
+        )
+        _forward_profile_stop(forward_profiler, "vision_adapter")
+
         # action processing
+        _forward_profile_start(forward_profiler, "action_tokenizer")
         f_a = self.icrt_action_encoder(action) # B, T, D
         f_a = f_a[:, :, None, :] # B, T, 1, self.latent_dim
 
@@ -422,6 +674,7 @@ class ICRT(nn.Module):
 
         f_sa = torch.cat([f_s, f_a], dim=2) # B, T, latent_len+1, self.latent_dim
         f_sa = f_sa.view(f_sa.shape[0], -1, f_sa.shape[-1]) # B, T * (latent_len+1), self.latent_dim
+        _forward_profile_stop(forward_profiler, "action_tokenizer")
         return f_sa
 
     def postprocessing(self, f_sa : torch.Tensor, B : int, T : int) -> tuple:
@@ -490,7 +743,13 @@ class ICRT(nn.Module):
         # preprocessing observations, proprio and actions
         return self.preprocessing_attention(observation, proprio_in, action_in)
 
-    def forward(self, sequences : dict) -> torch.Tensor:
+    def forward(
+        self,
+        sequences : dict,
+        *,
+        forward_profiler : Optional[Any] = None,
+        deduplicate_controlled_vision: bool = False,
+    ) -> torch.Tensor:
         """
         sequences: dict of tensors
             observation : B, T, N, 3, H, W (batch size, timesteps, num_cameras, 3, height, width)
@@ -503,6 +762,7 @@ class ICRT(nn.Module):
         action = sequences['action']
         prompt_mask = sequences['prompt_mask']
         weight_mask = sequences['weight_mask'] # B, 1
+        mode_id = sequences.get('mode_id')
 
         if self.pred_action_only:
             # remove eos 
@@ -516,7 +776,20 @@ class ICRT(nn.Module):
         action_in = action[:, :, 0] # B, T, num_pred_steps, proprio_dim -> B, T, proprio_dim
 
         # preprocessing observations, proprio and actions
-        f_sa = self.preprocessing(observation, proprio_in, action_in)
+        f_sa = self.preprocessing(
+            observation,
+            proprio_in,
+            action_in,
+            mode_id=mode_id,
+            mode_mask=prompt_mask,
+            require_mode_id=self.mode_conditioning == "learned",
+            forward_profiler=forward_profiler,
+            deduplicate_controlled_vision=deduplicate_controlled_vision,
+            sequence_lengths=sequences.get("sequence_lengths"),
+            support_num_steps=sequences.get("support_num_steps"),
+            within_twin_index=sequences.get("within_twin_index"),
+            vision_padding_observation=sequences.get("vision_padding_observation"),
+        )
 
         # if self.no_prompt_loss:
         #     B, seq_length = f_sa.shape[0], f_sa.shape[1]
@@ -530,9 +803,12 @@ class ICRT(nn.Module):
         mask = None
 
         # forward LM 
+        _forward_profile_start(forward_profiler, "transformer")
         out = self.llama(f_sa,mask) # B, T * (latent_len+1), self.latent_dim
+        _forward_profile_stop(forward_profiler, "transformer")
 
         # parse output into state and action 
+        _forward_profile_start(forward_profiler, "output_head_loss")
         out = out.view(B, T, -1, self.latent_dim) # B, T, latent_len+1, self.latent_dim
 
         # predicting action, proprio, and eos
@@ -601,6 +877,7 @@ class ICRT(nn.Module):
             "kl_loss": kl_loss,
             "loss": loss, 
         }
+        _forward_profile_stop(forward_profiler, "output_head_loss")
         return loss, loss_dict
 
     def get_total_parameters(self):
@@ -636,6 +913,7 @@ class ICRT(nn.Module):
         proprio = sequences['proprio']
         action = sequences.get("action", None)
         prompt_mask = sequences.get("prompt_mask", None)
+        mode_id = sequences.get("mode_id", None)
 
         if action is not None and self.pred_action_only:
             # need to remove eos 
@@ -654,7 +932,14 @@ class ICRT(nn.Module):
                 action = torch.concatenate([action, torch.zeros(B, 1, self.action_dim).to(device=action.device)], dim=1)
 
         # preprocessing observations, proprio and actions
-        f_sa = self.preprocessing(observation, proprio, action)
+        f_sa = self.preprocessing(
+            observation,
+            proprio,
+            action,
+            mode_id=mode_id,
+            mode_mask=None,
+            require_mode_id=False,
+        )
 
         # if self.no_prompt_loss and prompt_mask is not None:
         #     B, seq_length = f_sa.shape[0], f_sa.shape[1]
@@ -781,6 +1066,11 @@ class ICRT(nn.Module):
         tmp = observation.copy()
         if self.last_observation is not None:
             for k in observation:
+                # mode_id is batch-level metadata, not a temporal observation.
+                # Keep the current value instead of concatenating it with the
+                # previous timestep.
+                if k == "mode_id":
+                    continue
                 observation[k] = torch.cat([self.last_observation[k], observation[k]], dim=1)
         self.last_observation = tmp
         observation["action"] = self.last_action
@@ -807,6 +1097,9 @@ class ICRT(nn.Module):
             gt_action = observation["action"]
         if self.last_observation is not None:
             for k in observation:
+                # mode_id has shape [B] and must not enter the temporal cache.
+                if k == "mode_id":
+                    continue
                 if self.last_observation[k] is not None:
                     observation[k] = torch.cat([self.last_observation[k], observation[k]], dim=1)
         self.last_observation = tmp

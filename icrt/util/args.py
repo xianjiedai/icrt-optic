@@ -1,3 +1,4 @@
+# Modified for the OPTIC benchmark's ICRT baseline: explicit mode conditioning (mode_conditioning, num_modes), proprio/action dimension overrides, dataset_type.
 import dataclasses
 from typing import Literal, Optional, Tuple, Union
 import enum
@@ -9,6 +10,9 @@ import tyro
 class DatasetConfig: 
     # Dataset config path 
     dataset_json : str
+
+    # dataset loader type
+    dataset_type : Literal["sequence", "sequence_wrap"] = "sequence"
 
     # Order the data episodes by language descriptions
     sort_by_lang : bool = True
@@ -94,6 +98,12 @@ class PolicyConfig:
 
     # add modality positional embeddings
     modality_pos_emb : bool = False
+
+    # Explicit conditioning for controlled in-context task modes.
+    mode_conditioning : Literal["none", "learned"] = "none"
+
+    # Number of controlled modes (object-following and location-following).
+    num_modes : int = 2
 
     # Separate encoder adapter for different cameras
     separate_camera_adapter : bool = True 
@@ -220,6 +230,12 @@ class SharedConfig:
     
     # use delta action
     use_delta_action : bool = True
+
+    # override proprio dimension (None = auto)
+    proprio_dim_override : Optional[int] = None
+
+    # override action dimension (None = auto)
+    action_dim_override : Optional[int] = None
 
     # scale action with calculated action statistics (json file)
     scale_action : Optional[str] = None

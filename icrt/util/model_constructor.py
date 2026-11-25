@@ -1,3 +1,4 @@
+# Modified for the OPTIC benchmark's ICRT baseline: proprio/action dimension overrides from SharedConfig.
 from typing import Union
 from icrt.util.args import ModelConfig, SharedConfig, VisionEncoderConfig, PolicyConfig
 from icrt.models.backbones.encoders import VisionEncoder, VisionEncoderCNN
@@ -43,9 +44,17 @@ def policy_constructor(
     """
     Instantiate a policy based on the policy_cfg
     """
-    # proprio and action dim 
-    proprio_dim = 10 if shared_config.rot_6d else 8
-    action_dim = 11 if shared_config.rot_6d else 8 
+    # proprio and action dim (allow overrides)
+    proprio_dim = (
+        shared_config.proprio_dim_override
+        if shared_config.proprio_dim_override is not None
+        else (10 if shared_config.rot_6d else 8)
+    )
+    action_dim = (
+        shared_config.action_dim_override
+        if shared_config.action_dim_override is not None
+        else (11 if shared_config.rot_6d else 8)
+    )
 
     model = ICRT(
         llama_ckpt_dir=policy_cfg.llama_ckpt_dir, 
@@ -61,6 +70,8 @@ def policy_constructor(
         lora_rank=policy_cfg.lora_rank,
         camera_pos_emb=policy_cfg.camera_pos_emb,
         modality_pos_emb=policy_cfg.modality_pos_emb,
+        mode_conditioning=policy_cfg.mode_conditioning,
+        num_modes=policy_cfg.num_modes,
         separate_camera_adapter=policy_cfg.separate_camera_adapter, 
         seq_length=shared_config.seq_length,
         rot_6d=shared_config.rot_6d,
